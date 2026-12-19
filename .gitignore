@@ -4,3 +4,6 @@ weights/
 samples/
 outputs/
 .venv/
+loras/*.safetensors
+loras/*.pt
+loras/*.bin

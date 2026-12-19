@@ -1,4 +1,4 @@
-r"""Gradio GUI for Jeveration text-to-image generation with image count and size dropdowns.
+r"""Gradio GUI for Jeveration text-to-image generation with count/size dropdowns, sampling controls, and optional 4-step SDXL-Lightning refiner + LoRA support.
 
     .\.venv\Scripts\python.exe gui.py
     .\.venv\Scripts\python.exe gui.py --open       # open automatically in the default browser
@@ -22,6 +22,7 @@ from PIL import Image, ImageOps
 import torch
 
 from app import T2I_EXAMPLES, WEIGHTS_REPO
+from refiner import SDXLLightningRefiner, move_jeveration, sample_jeveration
 
 SIZE_OPTIONS = {
     "256 × 256": (256, 256),
@@ -35,7 +36,19 @@ SIZE_OPTIONS = {
 }
 DEFAULT_SIZE = "512 × 512 (Native)"
 COUNT_OPTIONS = [1, 2, 3, 4, 6, 8, 9, 12, 16]
-DEFAULT_OUTPUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "outputs")
+REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_OUTPUT_DIR = os.path.join(REPO_ROOT, "outputs")
+DEFAULT_LORAS_DIR = os.path.join(REPO_ROOT, "loras")
+LORA_EXTENSIONS = (".safetensors", ".pt", ".bin")
+
+
+def list_local_loras(loras_dir=DEFAULT_LORAS_DIR):
+    choices = ["None"]
+    if os.path.isdir(loras_dir):
+        for name in sorted(os.listdir(loras_dir)):
+            if name.lower().endswith(LORA_EXTENSIONS):
+                choices.append(name)
+    return choices
 
 
 def resize_output(image_array, width, height):
@@ -83,7 +96,30 @@ def load_pipeline(args):
     return pipe
 
 
-def generate_images(pipe, prompt, num_images, size_label, seed, randomize_seed, auto_save, output_dir, progress=None):
+def generate_images(
+    pipe,
+    refiner,
+    target_device,
+    prompt,
+    num_images,
+    size_label,
+    seed,
+    randomize_seed,
+    auto_save,
+    jev_steps,
+    cfg_scale,
+    temperature,
+    top_p,
+    use_refiner,
+    refiner_strength,
+    refiner_steps,
+    lora_choice,
+    lora_custom,
+    lora_scale,
+    output_dir=DEFAULT_OUTPUT_DIR,
+    loras_dir=DEFAULT_LORAS_DIR,
+    progress=None,
+):
     prompt = (prompt or "").strip()
     if not prompt:
         raise ValueError("Please enter a prompt.")
@@ -91,6 +127,77 @@ def generate_images(pipe, prompt, num_images, size_label, seed, randomize_seed, 
     count = int(num_images)
     width, height = SIZE_OPTIONS[size_label]
     base_seed = random.randint(0, 2**31 - 1) if randomize_seed else int(seed)
+    dev = torch.device(target_device)
+    cuda = dev.type == "cuda"
+
+    # Resolve LoRA path / HF repo id
+    lora_spec = (lora_custom or "").strip()
+    if not lora_spec and lora_choice and lora_choice != "None":
+        lora_spec = os.path.join(loras_dir, lora_choice)
+
+    # Ensure Jeveration is on target device (and SDXL off GPU if previously used)
+    if refiner is not None and cuda and pipe.device.type != "cuda":
+        refiner.to_device("cpu")
+        move_jeveration(pipe, dev)
+
+    if cuda:
+        torch.cuda.synchronize(dev)
+    t0 = time.perf_counter()
+
+    raw_images = []
+    seeds_used = []
+    for i in range(count):
+        if progress is not None:
+            progress((i, count * (2 if use_refiner else 1)), desc=f"Jeveration {i + 1}/{count}...")
+        s = base_seed + i
+        seeds_used.append(s)
+        arr = sample_jeveration(
+            pipe,
+            prompt,
+            s,
+            steps=int(jev_steps),
+            cfg_scale=float(cfg_scale),
+            temperature=float(temperature),
+            top_p=float(top_p),
+        )
+        raw_images.append(arr)
+
+    if cuda:
+        torch.cuda.synchronize(dev)
+    jev_ms = (time.perf_counter() - t0) * 1000.0
+
+    refiner_ms = 0.0
+    if use_refiner:
+        if refiner is None:
+            raise ValueError("Refiner is not initialized.")
+        t_ref = time.perf_counter()
+        if cuda:
+            move_jeveration(pipe, "cpu")
+        pil_drafts = [Image.fromarray(arr) for arr in raw_images]
+
+        def ref_prog(idx, total):
+            if progress is not None:
+                progress((count + idx, count * 2), desc=f"SDXL Refiner {idx + 1}/{total}...")
+
+        final_images = refiner.refine_batch(
+            pil_drafts,
+            prompt=prompt,
+            seeds=seeds_used,
+            target_size=(width, height),
+            strength=float(refiner_strength),
+            steps=int(refiner_steps),
+            guidance_scale=0.0,
+            lora_spec=lora_spec,
+            lora_scale=float(lora_scale),
+            progress_cb=ref_prog,
+        )
+        if cuda:
+            torch.cuda.synchronize(dev)
+        refiner_ms = (time.perf_counter() - t_ref) * 1000.0
+    else:
+        final_images = [resize_output(arr, width, height) for arr in raw_images]
+
+    total_ms = (time.perf_counter() - t0) * 1000.0
 
     save_dir = None
     if auto_save:
@@ -98,65 +205,93 @@ def generate_images(pipe, prompt, num_images, size_label, seed, randomize_seed, 
         save_dir = os.path.join(output_dir, stamp)
         os.makedirs(save_dir, exist_ok=True)
 
-    cuda = pipe.device.type == "cuda"
-    if cuda:
-        torch.cuda.synchronize(pipe.device)
-    t0 = time.perf_counter()
-
     results = []
-    seeds_used = []
-    for i in range(count):
-        if progress is not None:
-            progress((i, count), desc=f"Generating image {i + 1}/{count}...")
-        s = base_seed + i
-        seeds_used.append(s)
-        raw = pipe.text_to_image([prompt], pipe.generator(s))[0]
-        img = resize_output(raw, width, height)
+    for i, (img, s) in enumerate(zip(final_images, seeds_used)):
         if save_dir is not None:
-            img.save(os.path.join(save_dir, f"{i:02d}_seed{s}_{width}x{height}.png"))
-        results.append((img, f"Seed {s} • {width}×{height}"))
+            suffix = "_refined" if use_refiner else ""
+            img.save(os.path.join(save_dir, f"{i:02d}_seed{s}_{width}x{height}{suffix}.png"))
+        tag = f"Seed {s} • {width}×{height}" + (" • SDXL Refined" if use_refiner else "")
+        results.append((img, tag))
 
-    if cuda:
-        torch.cuda.synchronize(pipe.device)
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    per_img_ms = elapsed_ms / count
-    device_name = torch.cuda.get_device_name(pipe.device) if cuda else "CPU"
+    device_name = torch.cuda.get_device_name(dev) if cuda else "CPU"
     seed_desc = f"seed {seeds_used[0]}" if count == 1 else f"seeds {seeds_used[0]}–{seeds_used[-1]}"
 
+    timing_detail = (
+        f"Jeveration {jev_ms:.0f} ms + SDXL Refiner {refiner_ms:.0f} ms"
+        if use_refiner
+        else f"{total_ms / count:.0f} ms/img"
+    )
     status = (
         f"Generated **{count}** image{'s' if count != 1 else ''} at **{width} × {height}** "
-        f"in **{elapsed_ms:.0f} ms** ({per_img_ms:.0f} ms/img) on {device_name} ({seed_desc})."
+        f"in **{total_ms:.0f} ms** ({timing_detail}) on {device_name} ({seed_desc})."
     )
+    if use_refiner and lora_spec:
+        status += f"  \nLoRA: `{os.path.basename(lora_spec)}` (scale {float(lora_scale):.2f})"
     if save_dir is not None:
         status += f"  \nSaved to `{save_dir}`"
 
     return results, base_seed, status
 
 
-def build_ui(pipe, output_dir=DEFAULT_OUTPUT_DIR):
+def build_ui(pipe, refiner, target_device="cuda", output_dir=DEFAULT_OUTPUT_DIR, loras_dir=DEFAULT_LORAS_DIR):
     import gradio as gr
 
-    def on_generate(prompt, num_images, size_label, seed, randomize_seed, auto_save, progress=gr.Progress()):
+    def on_generate(
+        prompt,
+        num_images,
+        size_label,
+        seed,
+        randomize_seed,
+        auto_save,
+        jev_steps,
+        cfg_scale,
+        temperature,
+        top_p,
+        use_refiner,
+        refiner_strength,
+        refiner_steps,
+        lora_choice,
+        lora_custom,
+        lora_scale,
+        progress=gr.Progress(),
+    ):
         try:
             return generate_images(
-                pipe,
-                prompt,
-                num_images,
-                size_label,
-                seed,
-                randomize_seed,
-                auto_save,
-                output_dir,
+                pipe=pipe,
+                refiner=refiner,
+                target_device=target_device,
+                prompt=prompt,
+                num_images=num_images,
+                size_label=size_label,
+                seed=seed,
+                randomize_seed=randomize_seed,
+                auto_save=auto_save,
+                jev_steps=jev_steps,
+                cfg_scale=cfg_scale,
+                temperature=temperature,
+                top_p=top_p,
+                use_refiner=use_refiner,
+                refiner_strength=refiner_strength,
+                refiner_steps=refiner_steps,
+                lora_choice=lora_choice,
+                lora_custom=lora_custom,
+                lora_scale=lora_scale,
+                output_dir=output_dir,
+                loras_dir=loras_dir,
                 progress=progress,
             )
-        except ValueError as exc:
+        except Exception as exc:
             raise gr.Error(str(exc))
+
+    def refresh_loras():
+        choices = list_local_loras(loras_dir)
+        return gr.Dropdown(choices=choices, value="None")
 
     with gr.Blocks(title="Jeveration Image Generator") as demo:
         gr.Markdown(
             "# Jeveration Image Generator\n"
-            "Single-pass text-to-image generation. Native model output is **512 × 512**; "
-            "other sizes in the dropdown are cleanly resized/cropped with Lanczos resampling."
+            "Fast text-to-image generation with **CFG / multi-step remasking** controls and an optional "
+            "**4-step SDXL-Lightning Refiner + SDXL LoRA** stage for photorealistic high-res detail."
         )
 
         with gr.Row():
@@ -180,7 +315,82 @@ def build_ui(pipe, output_dir=DEFAULT_OUTPUT_DIR):
                 with gr.Row():
                     seed = gr.Number(label="Seed", value=0, precision=0)
                     randomize_seed = gr.Checkbox(label="Randomize seed", value=True)
-                    auto_save = gr.Checkbox(label="Auto-save PNGs to outputs/", value=True)
+                    auto_save = gr.Checkbox(label="Auto-save PNGs", value=True)
+
+                with gr.Accordion("Jeveration Quality Settings (CFG, Steps, Sampling)", open=True):
+                    with gr.Row():
+                        jev_steps = gr.Slider(
+                            label="Jeveration Steps (iterative remasking)",
+                            minimum=1,
+                            maximum=4,
+                            step=1,
+                            value=1,
+                            info="1 = fastest; 4 = better hands & fine structure",
+                        )
+                        cfg_scale = gr.Slider(
+                            label="CFG Scale",
+                            minimum=1.0,
+                            maximum=4.0,
+                            step=0.25,
+                            value=2.0,
+                            info="2.0–3.0 = sharper realism; 1.0 = raw baseline",
+                        )
+                    with gr.Row():
+                        temperature = gr.Slider(
+                            label="Temperature",
+                            minimum=0.2,
+                            maximum=1.2,
+                            step=0.05,
+                            value=0.85,
+                        )
+                        top_p = gr.Slider(
+                            label="Top-p",
+                            minimum=0.5,
+                            maximum=1.0,
+                            step=0.05,
+                            value=0.95,
+                        )
+
+                with gr.Accordion("4-Step SDXL-Lightning Refiner + LoRA (Optional)", open=False):
+                    use_refiner = gr.Checkbox(
+                        label="Enable 4-step SDXL-Lightning Refiner (downloads on first use)",
+                        value=False,
+                    )
+                    with gr.Row():
+                        refiner_strength = gr.Slider(
+                            label="Refiner Strength (denoise)",
+                            minimum=0.15,
+                            maximum=0.75,
+                            step=0.05,
+                            value=0.35,
+                            info="0.25–0.40 keeps layout while adding realistic texture",
+                        )
+                        refiner_steps = gr.Slider(
+                            label="Refiner Steps",
+                            minimum=2,
+                            maximum=8,
+                            step=1,
+                            value=4,
+                        )
+                    with gr.Row():
+                        lora_choice = gr.Dropdown(
+                            label="Local SDXL LoRA (from loras/ folder)",
+                            choices=list_local_loras(loras_dir),
+                            value="None",
+                            scale=3,
+                        )
+                        refresh_btn = gr.Button("Refresh", scale=1)
+                    lora_custom = gr.Textbox(
+                        label="Or Custom LoRA Path / Hugging Face Repo ID",
+                        placeholder="e.g. D:\\loras\\realism.safetensors  or  repo/name:weights.safetensors",
+                    )
+                    lora_scale = gr.Slider(
+                        label="LoRA Strength",
+                        minimum=0.0,
+                        maximum=1.5,
+                        step=0.05,
+                        value=0.8,
+                    )
 
                 generate_btn = gr.Button("Generate", variant="primary", size="lg")
                 status = gr.Markdown()
@@ -190,7 +400,7 @@ def build_ui(pipe, output_dir=DEFAULT_OUTPUT_DIR):
                     label="Generated Images",
                     format="png",
                     columns=2,
-                    height=620,
+                    height=680,
                     object_fit="contain",
                     buttons=["download", "download_all", "fullscreen"],
                 )
@@ -202,7 +412,25 @@ def build_ui(pipe, output_dir=DEFAULT_OUTPUT_DIR):
             examples_per_page=12,
         )
 
-        inputs = [prompt, num_images, size, seed, randomize_seed, auto_save]
+        refresh_btn.click(refresh_loras, inputs=[], outputs=[lora_choice])
+        inputs = [
+            prompt,
+            num_images,
+            size,
+            seed,
+            randomize_seed,
+            auto_save,
+            jev_steps,
+            cfg_scale,
+            temperature,
+            top_p,
+            use_refiner,
+            refiner_strength,
+            refiner_steps,
+            lora_choice,
+            lora_custom,
+            lora_scale,
+        ]
         outputs = [gallery, seed, status]
         generate_btn.click(on_generate, inputs=inputs, outputs=outputs)
         prompt.submit(on_generate, inputs=inputs, outputs=outputs)
@@ -219,6 +447,7 @@ def main():
     ap.add_argument("--tatitok", default=None, help="local copy of TA-TiTok VQ-128 (default: Hugging Face Hub)")
     ap.add_argument("--clip", default=None, help="local copy of CLIP ViT-L/14-336 (default: Hugging Face Hub)")
     ap.add_argument("--output-dir", default=DEFAULT_OUTPUT_DIR, help="folder for auto-saved PNGs")
+    ap.add_argument("--loras-dir", default=DEFAULT_LORAS_DIR, help="folder scanned for local SDXL LoRA files")
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=7860)
@@ -226,8 +455,16 @@ def main():
     ap.add_argument("--share", action="store_true", help="also create a temporary public gradio.live link")
     args = ap.parse_args()
 
+    os.makedirs(args.loras_dir, exist_ok=True)
     pipe = load_pipeline(args)
-    demo = build_ui(pipe, output_dir=args.output_dir)
+    refiner = SDXLLightningRefiner(device=args.device)
+    demo = build_ui(
+        pipe,
+        refiner,
+        target_device=args.device,
+        output_dir=args.output_dir,
+        loras_dir=args.loras_dir,
+    )
     demo.queue().launch(
         server_name=args.host,
         server_port=args.port,
